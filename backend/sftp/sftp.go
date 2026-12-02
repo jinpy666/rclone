@@ -2628,6 +2628,15 @@ func (o *Object) ModTime(ctx context.Context) time.Time {
 	return time.Unix(int64(o.modTime), 0)
 }
 
+// Metadata exposes the object's POSIX mode to `operations/stat --metadata`
+// (and therefore to the DBX Files detail pane). Directory metadata is not
+// available here because rclone's DirEntry path does not carry it.
+func (o *Object) Metadata(ctx context.Context) (fs.Metadata, error) {
+	return fs.Metadata{
+		"mode": fmt.Sprintf("%0o", o.mode),
+	}, nil
+}
+
 // path returns the native SFTP path of the object
 func (o *Object) path() string {
 	return o.fs.remotePath(o.remote)
@@ -2892,6 +2901,72 @@ func (o *Object) Remove(ctx context.Context) error {
 	return err
 }
 
+// Command implements fs.Commander so rc users (and the DBX Files plugin)
+// can reach the SFTP protocol's SETSTAT/chmod, which has no dedicated rc
+// endpoint upstream.
+func (f *Fs) Command(ctx context.Context, name string, arg []string, opt map[string]string) (any, error) {
+	switch name {
+	case "chmod":
+		return f.chmodCommand(ctx, arg)
+	case "stat":
+		return f.statCommand(ctx, arg)
+	default:
+		return nil, fs.ErrorCommandNotFound
+	}
+}
+
+// chmodCommand implements `command=chmod arg=[<path> <octal-mode>]`.
+//
+// The path is relative to the Fs root (same spelling every other sftp
+// operation takes); the mode accepts permission bits only (0..7777).
+func (f *Fs) chmodCommand(ctx context.Context, arg []string) (any, error) {
+	if len(arg) != 2 {
+		return nil, errors.New("chmod: expected 2 arguments: <path> <octal-mode>")
+	}
+	remote, modeText := arg[0], arg[1]
+	if remote == "" {
+		return nil, errors.New("chmod: empty path")
+	}
+	mode, err := strconv.ParseUint(modeText, 8, 32)
+	if err != nil || mode > 0o7777 {
+		return nil, fmt.Errorf("chmod: invalid mode %q: want octal 0..7777", modeText)
+	}
+	c, err := f.getSftpConnection(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("chmod: %w", err)
+	}
+	err = c.sftpClient.Chmod(f.remotePath(remote), os.FileMode(mode))
+	f.putSftpConnection(&c, err)
+	if err != nil {
+		return nil, fmt.Errorf("chmod %q: %w", remote, err)
+	}
+	return []string{fmt.Sprintf("%s: mode %04o", remote, mode)}, nil
+}
+
+// statCommand implements `command=stat arg=[<path>]`.
+//
+// It exposes the POSIX permission bits and directory flag because the sftp
+// backend does not implement fs.Metadataer, so `operations/stat --metadata`
+// cannot report a mode. The DBX Files plugin uses this to inherit a target
+// directory's permissions after uploads and mkdir.
+func (f *Fs) statCommand(ctx context.Context, arg []string) (any, error) {
+	if len(arg) != 1 {
+		return nil, errors.New("stat: expected 1 argument: <path>")
+	}
+	remote := arg[0]
+	if remote == "" {
+		return nil, errors.New("stat: empty path")
+	}
+	info, err := f.stat(ctx, remote)
+	if err != nil {
+		return nil, fmt.Errorf("stat %q: %w", remote, err)
+	}
+	return map[string]any{
+		"mode":  fmt.Sprintf("%04o", info.Mode().Perm()),
+		"isDir": info.IsDir(),
+	}, nil
+}
+
 // Check the interfaces are satisfied
 var (
 	_ fs.Fs             = &Fs{}
@@ -2903,5 +2978,7 @@ var (
 	_ fs.DirSetModTimer = &Fs{}
 	_ fs.Abouter        = &Fs{}
 	_ fs.Shutdowner     = &Fs{}
+	_ fs.Commander      = &Fs{}
 	_ fs.Object         = &Object{}
+	_ fs.Metadataer     = &Object{}
 )

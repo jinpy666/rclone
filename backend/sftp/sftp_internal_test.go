@@ -786,3 +786,70 @@ func (f *Fs) InternalTest(t *testing.T) {
 
 // Check interface
 var _ fstests.InternalTester = (*Fs)(nil)
+
+func TestChmodCommandValidation(t *testing.T) {
+	ctx := context.Background()
+	f := &Fs{}
+
+	// Unknown commands surface the standard sentinel so the rc layer can
+	// report "command not found" the same way every other backend does.
+	_, err := f.Command(ctx, "nope", nil, nil)
+	assert.ErrorIs(t, err, fs.ErrorCommandNotFound)
+
+	for _, tc := range []struct {
+		name string
+		arg  []string
+	}{
+		{"no args", nil},
+		{"one arg", []string{"file"}},
+		{"too many args", []string{"file", "0644", "extra"}},
+		{"empty path", []string{"", "0644"}},
+		{"non octal", []string{"file", "abc"}},
+		{"out of range", []string{"file", "10000"}},
+		{"negative", []string{"file", "-644"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// These all fail validation before any SSH connection is needed.
+			_, err := f.Command(ctx, "chmod", tc.arg, nil)
+			assert.Error(t, err)
+			assert.NotErrorIs(t, err, fs.ErrorCommandNotFound)
+		})
+	}
+}
+
+func TestStatCommandValidation(t *testing.T) {
+	ctx := context.Background()
+	f := &Fs{}
+
+	for _, tc := range []struct {
+		name string
+		arg  []string
+	}{
+		{"no args", nil},
+		{"too many args", []string{"a", "b"}},
+		{"empty path", []string{""}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Validation fails before any SSH connection is needed.
+			_, err := f.Command(ctx, "stat", tc.arg, nil)
+			assert.Error(t, err)
+			assert.NotErrorIs(t, err, fs.ErrorCommandNotFound)
+		})
+	}
+}
+
+func TestObjectMetadataReportsMode(t *testing.T) {
+	ctx := context.Background()
+
+	// Plain permission bits.
+	o := &Object{mode: 0o644}
+	metadata, err := o.Metadata(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, "644", metadata["mode"])
+
+	// Stat-derived modes carry the file-type bits, same as the local backend.
+	o = &Object{mode: 0o100640}
+	metadata, err = o.Metadata(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, "100640", metadata["mode"])
+}
