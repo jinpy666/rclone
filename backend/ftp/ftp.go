@@ -801,7 +801,7 @@ func (f *Fs) dirFromStandardPath(dir string) string {
 	return f.opt.Enc.FromStandardPath(dir)
 }
 
-// findItem finds a directory entry for the name in its parent directory
+// findItem finds the directory entry for the item at remote
 func (f *Fs) findItem(ctx context.Context, remote string) (entry *ftp.Entry, err error) {
 	// defer fs.Trace(remote, "")("o=%v, err=%v", &o, &err)
 	if remote == "" || remote == "." || remote == "/" {
@@ -841,21 +841,70 @@ func (f *Fs) findItem(ctx context.Context, remote string) (entry *ftp.Entry, err
 		return entry, nil
 	}
 
-	dir := path.Dir(remote)
-	base := path.Base(remote)
-
-	files, err := c.List(f.dirFromStandardPath(dir))
+	// Without MLST the item used to be resolved by listing its whole parent
+	// directory and scanning for the name. On servers whose FTP root holds
+	// thousands of slow-to-stat entries that single listing can exceed
+	// connection timeouts, and findItem sits on hot paths: NewFs's
+	// root-is-file check, every NewObject stat and dirExists/getInfo all
+	// funnel through here. Probe the item itself instead:
+	//   - CWD succeeding proves the item is a directory with no listing on
+	//     the wire at all. The pooled connection's working directory (saved
+	//     via PWD, as rclone paths may be relative to it) is restored before
+	//     the connection goes back to the pool.
+	//   - LIST against a file path makes conforming servers send the file's
+	//     own entry, so NewFs still detects file roots exactly as before.
+	serverPath := f.dirFromStandardPath(remote)
+	if cwd, pwdErr := c.CurrentDir(); pwdErr == nil && c.ChangeDir(serverPath) == nil {
+		restoreErr := c.ChangeDir(cwd)
+		if restoreErr != nil {
+			// The working directory could not be restored: never hand a
+			// connection with a different relative-path base back to the
+			// pool, drop it instead.
+			_ = c.Quit()
+		}
+		f.putFtpConnection(&c, restoreErr)
+		return &ftp.Entry{
+			Name: "",
+			Type: ftp.EntryTypeFolder,
+			Time: time.Now(),
+		}, nil
+	}
+	files, err := c.List(serverPath)
 	f.putFtpConnection(&c, err)
 	if err != nil {
-		return nil, translateErrorFile(err)
+		err = translateErrorFile(err)
+		if err == fs.ErrorObjectNotFound {
+			return nil, nil
+		}
+		return nil, err
 	}
-	for _, file := range files {
-		f.entryToStandard(file)
-		if file.Name == base {
-			return file, nil
+	entry = entryFromProbeList(files)
+	if entry != nil {
+		f.entryToStandard(entry)
+	}
+	return entry, nil
+}
+
+// entryFromProbeList interprets a LIST issued against the item's own path
+// (see findItem): a conforming server answers a file path with the file's
+// single entry, and a directory path with the directory's children.
+func entryFromProbeList(entries []*ftp.Entry) *ftp.Entry {
+	switch len(entries) {
+	case 0:
+		// No parseable line: treat the item as absent, exactly like the
+		// previous parent-listing scan coming up empty.
+		return nil
+	case 1:
+		return entries[0]
+	default:
+		// Several lines cannot describe a single file: the server refused
+		// the CWD probe but listed a directory's contents after all.
+		return &ftp.Entry{
+			Name: "",
+			Type: ftp.EntryTypeFolder,
+			Time: time.Now(),
 		}
 	}
-	return nil, nil
 }
 
 // NewObject finds the Object at remote.  If it can't be found

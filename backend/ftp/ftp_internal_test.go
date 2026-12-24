@@ -246,6 +246,216 @@ func TestPutFtpConnectionDiscardsDeadConnection(t *testing.T) {
 	})
 }
 
+// TestEntryFromProbeList covers the interpretation of a LIST issued against
+// the item's own path (dbx issue #121): a single line is the file itself,
+// several lines can only be a refused-CWD directory listing, and no
+// parseable line means the item is absent.
+func TestEntryFromProbeList(t *testing.T) {
+	file := &ftp.Entry{Name: "hz", Type: ftp.EntryTypeFile, Size: 512}
+
+	assert.Nil(t, entryFromProbeList(nil))
+	assert.Nil(t, entryFromProbeList([]*ftp.Entry{}))
+
+	got := entryFromProbeList([]*ftp.Entry{file})
+	assert.Same(t, file, got)
+
+	folder := entryFromProbeList([]*ftp.Entry{file, file, file})
+	require.NotNil(t, folder)
+	assert.Equal(t, ftp.EntryTypeFolder, folder.Type)
+}
+
+// scriptedFTPServer is a fake FTP control-connection server whose replies
+// come from a per-command handler, with a companion data listener so LIST
+// replies can carry real entries through a data connection. It exists to
+// pin the findItem probe protocol: directory items must be resolved with
+// CWD alone and never through a listing of their parent directory.
+type scriptedFTPServer struct {
+	ln     net.Listener
+	dataLn net.Listener
+	mu     sync.Mutex
+	conn   net.Conn
+	// commands records every control command received.
+	commands []string
+	handler  func(cmd string) string
+}
+
+func startScriptedFTPServer(t *testing.T, handler func(cmd string) string) *scriptedFTPServer {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	dataLn, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	s := &scriptedFTPServer{ln: ln, dataLn: dataLn, handler: handler}
+	go s.serve()
+	t.Cleanup(s.close)
+	return s
+}
+
+func (s *scriptedFTPServer) serve() {
+	conn, err := s.ln.Accept()
+	if err != nil {
+		return
+	}
+	s.mu.Lock()
+	s.conn = conn
+	s.mu.Unlock()
+	defer func() { _ = conn.Close() }()
+	_, _ = fmt.Fprint(conn, "220 fake FTP server\r\n")
+	scanner := bufio.NewScanner(conn)
+	for scanner.Scan() {
+		cmd := strings.TrimSpace(scanner.Text())
+		s.mu.Lock()
+		s.commands = append(s.commands, cmd)
+		s.mu.Unlock()
+		_, _ = fmt.Fprint(conn, s.handler(cmd)+"\r\n")
+	}
+}
+
+// reply writes a control-connection line from outside the serve loop
+// (used for the trailing 226 after a data connection is closed).
+func (s *scriptedFTPServer) reply(line string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.conn != nil {
+		_, _ = fmt.Fprint(s.conn, line+"\r\n")
+	}
+}
+
+// serveData accepts one data connection and serves the given LIST lines on
+// it. The trailing 226 control reply is delayed past the handler's
+// synchronous 150 so the control stream stays ordered (150 first, 226 only
+// once the client has had the chance to consume the data stream).
+func (s *scriptedFTPServer) serveData(lines []string) {
+	if tc, ok := s.dataLn.(*net.TCPListener); ok {
+		_ = tc.SetDeadline(time.Now().Add(5 * time.Second))
+	}
+	conn, err := s.dataLn.Accept()
+	if err != nil {
+		return
+	}
+	if len(lines) > 0 {
+		_, _ = fmt.Fprint(conn, strings.Join(lines, "\r\n")+"\r\n")
+	}
+	_ = conn.(*net.TCPConn).CloseWrite() // EOF for the client's scanner
+	time.Sleep(200 * time.Millisecond)   // let the 150 land and data be read
+	_ = conn.Close()
+	s.reply("226 Transfer complete")
+}
+
+// commands returns a copy of every control command seen so far.
+func (s *scriptedFTPServer) commandsSeen() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.commands...)
+}
+
+func (s *scriptedFTPServer) close() {
+	s.mu.Lock()
+	conn := s.conn
+	s.conn = nil
+	s.mu.Unlock()
+	if conn != nil {
+		_ = conn.Close()
+	}
+	_ = s.ln.Close()
+	_ = s.dataLn.Close()
+}
+
+// The FTP root of the issue #121 scenario: a huge parent directory that is
+// expensive to LIST. A regression back to parent listings would issue
+// "LIST /" here, which the fake server deliberately never serves.
+func newFindItemFs(t *testing.T, server *scriptedFTPServer) *Fs {
+	t.Helper()
+	c, err := ftp.Dial(server.ln.Addr().String())
+	require.NoError(t, err)
+	// Seed the pool directly (no login): the fake server answers 200 to
+	// FEAT, so the connection has no MLST and findItem takes the probe path.
+	return &Fs{opt: Options{}, pool: []*ftp.ServerConn{c}}
+}
+
+// TestFindItemDirectoryUsesCwdNotParentList checks that resolving a
+// directory item costs PWD/CWD/CWD and no LIST at all — the issue #121
+// regression guard against the full parent-directory listing.
+func TestFindItemDirectoryUsesCwdNotParentList(t *testing.T) {
+	var server *scriptedFTPServer
+	server = startScriptedFTPServer(t, func(cmd string) string {
+		switch cmd {
+		case "PWD":
+			return `257 "/" is the current directory`
+		case "CWD /hz":
+			return "250 Directory successfully changed."
+		case "CWD /":
+			return "250 Directory successfully changed."
+		}
+		return "550 unavailable"
+	})
+	f := newFindItemFs(t, server)
+
+	entry, err := f.findItem(context.Background(), "/hz")
+	require.NoError(t, err)
+	require.NotNil(t, entry)
+	assert.Equal(t, ftp.EntryTypeFolder, entry.Type)
+
+	assert.Equal(t, []string{"PWD", "CWD /hz", "CWD /"}, server.commandsSeen())
+}
+
+// TestFindItemFileViaSelfList checks that a file item is resolved by LISTing
+// its own path (servers answer a file path with the file's own entry), with
+// no listing of the parent directory on the wire.
+func TestFindItemFileViaSelfList(t *testing.T) {
+	var server *scriptedFTPServer
+	server = startScriptedFTPServer(t, func(cmd string) string {
+		switch {
+		case cmd == "PWD":
+			return `257 "/" is the current directory`
+		case cmd == "CWD /hz":
+			return "550 Failed to change directory."
+		case cmd == "EPSV":
+			go server.serveData([]string{"-rw-r--r--   1 owner  group     512 Dec 24 10:00 hz"})
+			return fmt.Sprintf("229 Entering Extended Passive Mode (|||%d|)", server.dataLn.Addr().(*net.TCPAddr).Port)
+		case cmd == "LIST /hz":
+			return "150 Here comes the directory listing."
+		}
+		return "550 unavailable"
+	})
+	f := newFindItemFs(t, server)
+
+	entry, err := f.findItem(context.Background(), "/hz")
+	require.NoError(t, err)
+	require.NotNil(t, entry)
+	assert.Equal(t, ftp.EntryTypeFile, entry.Type)
+	assert.Equal(t, uint64(512), entry.Size)
+
+	// The only LIST on the wire must target the item itself, never "/".
+	for _, cmd := range server.commandsSeen() {
+		assert.NotEqual(t, "LIST /", cmd, "parent directory must not be listed")
+	}
+}
+
+// TestFindItemMissingItem checks that a missing item (CWD and LIST both
+// refused) resolves to the same not-found shape as the previous parent
+// listing scan: nil entry, nil error.
+func TestFindItemMissingItem(t *testing.T) {
+	var server *scriptedFTPServer
+	server = startScriptedFTPServer(t, func(cmd string) string {
+		switch {
+		case cmd == "PWD":
+			return `257 "/" is the current directory`
+		case cmd == "EPSV":
+			go server.serveData(nil)
+			return fmt.Sprintf("229 Entering Extended Passive Mode (|||%d|)", server.dataLn.Addr().(*net.TCPAddr).Port)
+		case cmd == "LIST /gone":
+			return "550 No such file or directory."
+		}
+		return "550 unavailable"
+	})
+	f := newFindItemFs(t, server)
+
+	entry, err := f.findItem(context.Background(), "/gone")
+	assert.NoError(t, err)
+	assert.Nil(t, entry)
+}
+
 // fakeDataReader stands in for the RETR data stream of ftpReadCloser.
 type fakeDataReader struct {
 	data     []byte
