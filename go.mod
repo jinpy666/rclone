@@ -284,3 +284,7 @@ require (
 	golang.org/x/mobile v0.0.0-20261011034528-197770444867
 	golang.org/x/term v0.47.0
 )
+
+// dbx: vendored jlaffaye/ftp fork with the SITE/raw-command channel and
+// POSIX mode parsing the FTP backend needs (see lib/vendor/ftp/go.mod).
+replace github.com/jlaffaye/ftp => ./lib/vendor/ftp
