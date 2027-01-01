@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/textproto"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -516,4 +517,227 @@ func TestFtpReadCloserClose(t *testing.T) {
 		assert.Len(t, f.pool, 1)
 		_ = f.pool[0].Quit()
 	})
+}
+
+// ---------------------------------------------------------------------------
+// dbx-plugin-files issue #97: SITE CHMOD backend command and POSIX stat.
+// ---------------------------------------------------------------------------
+
+// newCommandFs seeds a pooled connection that logged in through the scripted
+// server, so FEAT has run and the server's capability line (MLST or not)
+// sticks. opts tweaks per-test replies via the handler itself.
+func newCommandFs(t *testing.T, server *scriptedFTPServer) *Fs {
+	t.Helper()
+	c, err := ftp.Dial(server.ln.Addr().String())
+	require.NoError(t, err)
+	require.NoError(t, c.Login("user", "pass"))
+	return &Fs{opt: Options{}, pool: []*ftp.ServerConn{c}}
+}
+
+// scriptedFTPServerWithCapabilities builds a server whose FEAT reply is
+// configurable; noFeat returns the plain 200 the other tests rely on.
+func featReply(features []string) string {
+	lines := []string{"211-Features:"}
+	for _, feature := range features {
+		lines = append(lines, " "+feature)
+	}
+	lines = append(lines, "211 End")
+	return strings.Join(lines, "\r\n")
+}
+
+func TestChmodCommandSendsSiteChmod(t *testing.T) {
+	var server *scriptedFTPServer
+	server = startScriptedFTPServer(t, func(cmd string) string {
+		switch {
+		case cmd == "USER user":
+			return "331 Please specify the password."
+		case cmd == "PASS pass":
+			return "230 Login successful."
+		case cmd == "FEAT":
+			return featReply(nil)
+		case cmd == "SITE CHMOD 0640 /hz":
+			return "200 SITE CHMOD command succeeded."
+		}
+		return "200 OK"
+	})
+	f := newCommandFs(t, server)
+
+	out, err := f.Command(context.Background(), "chmod", []string{"/hz", "0640"}, nil)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"/hz: mode 0640"}, out)
+	assert.Contains(t, server.commandsSeen(), "SITE CHMOD 0640 /hz")
+}
+
+func TestChmodCommandUnsupportedByServer(t *testing.T) {
+	var server *scriptedFTPServer
+	server = startScriptedFTPServer(t, func(cmd string) string {
+		switch {
+		case cmd == "USER user":
+			return "331 Please specify the password."
+		case cmd == "PASS pass":
+			return "230 Login successful."
+		case cmd == "FEAT":
+			return featReply(nil)
+		case strings.HasPrefix(cmd, "SITE CHMOD"):
+			return "502 SITE command not implemented."
+		}
+		return "200 OK"
+	})
+	f := newCommandFs(t, server)
+
+	_, err := f.Command(context.Background(), "chmod", []string{"/hz", "0640"}, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "SITE CHMOD unsupported by server (502")
+}
+
+func TestChmodCommandArgumentValidation(t *testing.T) {
+	f := &Fs{opt: Options{}}
+	_, err := f.Command(context.Background(), "chmod", []string{"/hz"}, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "expected 2 arguments")
+
+	_, err = f.Command(context.Background(), "chmod", []string{"", "0640"}, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "empty path")
+
+	_, err = f.Command(context.Background(), "chmod", []string{"/hz", "9"}, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "invalid mode")
+
+	_, err = f.Command(context.Background(), "chmod", []string{"/hz", "17777"}, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "invalid mode")
+
+	_, err = f.Command(context.Background(), "bogus", nil, nil)
+	require.ErrorIs(t, err, fs.ErrorCommandNotFound)
+}
+
+func TestStatCommandMLSTReportsMode(t *testing.T) {
+	var server *scriptedFTPServer
+	server = startScriptedFTPServer(t, func(cmd string) string {
+		switch {
+		case cmd == "USER user":
+			return "331 Please specify the password."
+		case cmd == "PASS pass":
+			return "230 Login successful."
+		case cmd == "FEAT":
+			return featReply([]string{"MLST type*;size*;modify*;UNIX.mode*"})
+		case cmd == "MLST /hz/data":
+			return "250-Listing /hz/data\r\n" +
+				" type=dir;size=4096;modify=20220813133357;UNIX.mode=0755; /hz/data\r\n" +
+				"250 End"
+		}
+		return "200 OK"
+	})
+	f := newCommandFs(t, server)
+
+	out, err := f.Command(context.Background(), "stat", []string{"/hz/data"}, nil)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]any{"mode": "0755", "isDir": true}, out)
+}
+
+func TestStatCommandMLSDWithoutModeLeavesModeUnknown(t *testing.T) {
+	// MLST supported but the server's fact set carries no UNIX.mode
+	// (pyftpdlib's default fact set, also on its MLSD lines): the item
+	// itself must still stat successfully with the mode left unset.
+	var server *scriptedFTPServer
+	server = startScriptedFTPServer(t, func(cmd string) string {
+		switch {
+		case cmd == "USER user":
+			return "331 Please specify the password."
+		case cmd == "PASS pass":
+			return "230 Login successful."
+		case cmd == "FEAT":
+			return featReply([]string{"MLST type*;size*;modify*"})
+		case cmd == "MLST /hz/data":
+			return "250-Listing /hz/data\r\n" +
+				" type=dir;size=4096;modify=20220813133357; /hz/data\r\n" +
+				"250 End"
+		case cmd == "EPSV":
+			go server.serveData([]string{
+				"type=dir;size=4096;modify=20220813133357; data",
+				"type=file;size=512;modify=20220813133357; file.txt",
+			})
+			return fmt.Sprintf("229 Entering Extended Passive Mode (|||%d|)", server.dataLn.Addr().(*net.TCPAddr).Port)
+		case cmd == "MLSD /hz":
+			// jlaffaye List() speaks MLSD once FEAT advertised MLST.
+			go server.serveData([]string{
+				"type=dir;size=4096;modify=20220813133357; data",
+				"type=file;size=512;modify=20220813133357; file.txt",
+			})
+			return "150 Here comes the directory listing."
+		}
+		return "200 OK"
+	})
+	f := newCommandFs(t, server)
+
+	out, err := f.Command(context.Background(), "stat", []string{"/hz/data"}, nil)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]any{"isDir": true}, out)
+}
+
+func TestStatCommandListOnlyOnServersWithoutMLST(t *testing.T) {
+	var server *scriptedFTPServer
+	server = startScriptedFTPServer(t, func(cmd string) string {
+		switch {
+		case cmd == "USER user":
+			return "331 Please specify the password."
+		case cmd == "PASS pass":
+			return "230 Login successful."
+		case cmd == "FEAT":
+			return featReply(nil)
+		case cmd == "EPSV":
+			go server.serveData([]string{
+				"-rw-r--r--   1 owner  group     512 Dec 24 10:00 hz",
+			})
+			return fmt.Sprintf("229 Entering Extended Passive Mode (|||%d|)", server.dataLn.Addr().(*net.TCPAddr).Port)
+		case cmd == "LIST /":
+			return "150 Here comes the directory listing."
+		}
+		return "200 OK"
+	})
+	f := newCommandFs(t, server)
+
+	out, err := f.Command(context.Background(), "stat", []string{"/hz"}, nil)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]any{"mode": "0644", "isDir": false}, out)
+}
+
+func TestStatCommandMissingItem(t *testing.T) {
+	var server *scriptedFTPServer
+	server = startScriptedFTPServer(t, func(cmd string) string {
+		switch {
+		case cmd == "USER user":
+			return "331 Please specify the password."
+		case cmd == "PASS pass":
+			return "230 Login successful."
+		case cmd == "FEAT":
+			return featReply(nil)
+		case cmd == "EPSV":
+			go server.serveData([]string{
+				"-rw-r--r--   1 owner  group     512 Dec 24 10:00 other",
+			})
+			return fmt.Sprintf("229 Entering Extended Passive Mode (|||%d|)", server.dataLn.Addr().(*net.TCPAddr).Port)
+		case cmd == "LIST /":
+			return "150 Here comes the directory listing."
+		}
+		return "200 OK"
+	})
+	f := newCommandFs(t, server)
+
+	_, err := f.Command(context.Background(), "stat", []string{"/gone"}, nil)
+	assert.ErrorIs(t, err, fs.ErrorObjectNotFound)
+}
+
+func TestObjectMetadataProjectsMode(t *testing.T) {
+	mode := os.FileMode(0o640)
+	o := &Object{fs: &Fs{opt: Options{}}, remote: "hz", info: &FileInfo{Name: "hz", mode: &mode}}
+	meta, err := o.Metadata(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, fs.Metadata{"mode": "0640"}, meta)
+
+	o.info.mode = nil
+	meta, err = o.Metadata(context.Background())
+	require.NoError(t, err)
+	assert.Nil(t, meta)
 }

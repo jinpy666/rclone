@@ -10,8 +10,10 @@ import (
 	"net"
 	"net/textproto"
 	"net/url"
+	"os"
 	"path"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -315,6 +317,10 @@ type FileInfo struct {
 	ModTime time.Time
 	precise bool // true if the time is precise
 	IsDir   bool
+	// mode carries the server-reported POSIX permission bits (MLST
+	// UNIX.mode fact or the ls-style LIST permission string); nil when the
+	// server does not report them. dbx-plugin-files issue #97.
+	mode *os.FileMode
 }
 
 // ------------------------------------------------------------
@@ -554,7 +560,13 @@ func (f *Fs) ftpConnection(ctx context.Context) (c *ftp.ServerConn, err error) {
 	})
 	if err != nil {
 		err = fmt.Errorf("failed to make FTP connection to %q: %w", f.dialAddr, err)
+		return c, err
 	}
+	// dbx: request the full MLST fact set (RFC-3659 §7.4) so GetEntry carries
+	// UNIX.mode where the server honours OPTS MLST (pyftpdlib, proftpd).
+	// Best-effort: servers that don't implement OPTS just answer 5xx and the
+	// stat command falls back to the parent-listing probe.
+	_, _, _ = c.RawCmd(-1, "OPTS MLST type;size;modify;perm;unique;UNIX.mode;UNIX.uid;UNIX.gid;")
 	return c, err
 }
 
@@ -925,6 +937,7 @@ func (f *Fs) NewObject(ctx context.Context, remote string) (o fs.Object, err err
 			Size:    entry.Size,
 			ModTime: entry.Time,
 			precise: f.fLstTime,
+			mode:    entry.Mode,
 		}
 		return o, nil
 	}
@@ -1021,6 +1034,7 @@ func (f *Fs) List(ctx context.Context, dir string) (entries fs.DirEntries, err e
 				Size:    object.Size,
 				ModTime: object.Time,
 				precise: f.fLstTime,
+				mode:    object.Mode,
 			}
 			o.info = info
 			entries = append(entries, o)
@@ -1087,6 +1101,7 @@ func (f *Fs) getInfo(ctx context.Context, remote string) (fi *FileInfo, err erro
 			ModTime: file.Time,
 			precise: f.fLstTime,
 			IsDir:   file.Type == ftp.EntryTypeFolder,
+			mode:    file.Mode,
 		}
 		return info, nil
 	}
@@ -1316,6 +1331,20 @@ func (o *Object) Storable() bool {
 	return true
 }
 
+// Metadata exposes the server-reported POSIX mode to `operations/stat
+// --metadata` (and therefore to the DBX Files detail pane). FTP servers only
+// provide modes through the MLST UNIX.mode fact or ls-style LIST output, so
+// the metadata is absent when the server does not report them.
+// dbx-plugin-files issue #97.
+func (o *Object) Metadata(ctx context.Context) (fs.Metadata, error) {
+	if o.info == nil || o.info.mode == nil {
+		return nil, nil
+	}
+	return fs.Metadata{
+		"mode": fmt.Sprintf("%04o", *o.info.mode&0o7777),
+	}, nil
+}
+
 // ftpReadCloser implements io.ReadCloser for FTP objects.
 type ftpReadCloser struct {
 	rc     io.ReadCloser
@@ -1516,6 +1545,193 @@ func (o *Object) Remove(ctx context.Context) (err error) {
 	return err
 }
 
+// Command implements fs.Commander so rc users (and the DBX Files plugin)
+// can reach the FTP protocol's SITE CHMOD, which has no dedicated rc
+// endpoint upstream. dbx-plugin-files issue #97.
+func (f *Fs) Command(ctx context.Context, name string, arg []string, opt map[string]string) (any, error) {
+	switch name {
+	case "chmod":
+		return f.chmodCommand(ctx, arg)
+	case "stat":
+		return f.statCommand(ctx, arg)
+	default:
+		return nil, fs.ErrorCommandNotFound
+	}
+}
+
+// chmodCommand implements `command=chmod arg=[<path> <octal-mode>]` by
+// sending `SITE CHMOD` on the control connection (supported by the common
+// UNIX ftpd family: vsftpd, proftpd, pure-ftpd, pyftpdlib).
+//
+// The path is relative to the Fs root (the same spelling every other
+// operation takes); the mode accepts permission bits only (0..7777) and is
+// sent as a 4-digit octal string. Servers that do not implement SITE CHMOD
+// answer 500/502/504 (or 202 "superfluous at this site"), which surfaces as
+// a distinct "SITE CHMOD unsupported by server" error callers can classify.
+func (f *Fs) chmodCommand(ctx context.Context, arg []string) (any, error) {
+	if len(arg) != 2 {
+		return nil, errors.New("chmod: expected 2 arguments: <path> <octal-mode>")
+	}
+	remote, modeText := arg[0], arg[1]
+	if remote == "" {
+		return nil, errors.New("chmod: empty path")
+	}
+	mode, err := strconv.ParseUint(modeText, 8, 32)
+	if err != nil || mode > 0o7777 {
+		return nil, fmt.Errorf("chmod: invalid mode %q: want octal 0..7777", modeText)
+	}
+	serverPath := f.opt.Enc.FromStandardPath(path.Join(f.root, remote))
+	c, err := f.getFtpConnection(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("chmod: %w", err)
+	}
+	modeText = fmt.Sprintf("%04o", mode)
+	code, msg, err := c.RawCmd(ftp.StatusCommandOK, "SITE CHMOD %s %s", modeText, serverPath)
+	f.putFtpConnection(&c, err)
+	if errX := textprotoError(err); errX != nil {
+		switch errX.Code {
+		case ftp.StatusCommandNotImplemented, // 202
+			ftp.StatusBadCommand,              // 500: command not recognised
+			ftp.StatusBadArguments,            // 501
+			ftp.StatusNotImplemented,          // 502: command not implemented
+			ftp.StatusNotImplementedParameter: // 504: parameter not implemented
+			return nil, fmt.Errorf("chmod %q: SITE CHMOD unsupported by server (%03d %s)", remote, errX.Code, errX.Msg)
+		}
+		return nil, fmt.Errorf("chmod %q: %w", remote, err)
+	}
+	switch code {
+	case ftp.StatusCommandOK: // 200: changed
+	case ftp.StatusCommandNotImplemented: // 202: reply class matches 2xx so ReadResponse keeps it
+		return nil, fmt.Errorf("chmod %q: SITE CHMOD unsupported by server (%03d %s)", remote, code, msg)
+	default:
+		return nil, fmt.Errorf("chmod %q: server rejected SITE CHMOD with %03d %s", remote, code, msg)
+	}
+	return []string{fmt.Sprintf("%s: mode %s", remote, modeText)}, nil
+}
+
+// statCommand implements `command=stat arg=[<path>]`.
+//
+// It exposes the POSIX permission bits and directory flag when the server
+// reports a mode, so the DBX Files plugin can inherit a target directory's
+// permissions after uploads and mkdir. Two sources, best effort:
+//   - MLST (RFC-3659): the server's UNIX.mode fact when it reports one;
+//   - a listing of the item's parent directory, matched by name: servers
+//     without MLST (vsftpd et al) still print ls-style permission strings.
+//
+// Unlike findItem (a hot path since dbx #121), stat is an explicit command:
+// its parent listing costs one data connection and only runs when MLST gave
+// no mode, which is acceptable here.
+func (f *Fs) statCommand(ctx context.Context, arg []string) (any, error) {
+	if len(arg) != 1 {
+		return nil, errors.New("stat: expected 1 argument: <path>")
+	}
+	remote := arg[0]
+	if remote == "" {
+		return nil, errors.New("stat: empty path")
+	}
+	full := path.Join(f.root, remote)
+	if full == "/" || full == "." || full == "" {
+		// The root is a directory by definition; its mode only surfaces
+		// when the server answers MLST for it (many refuse).
+		mode, err := f.rootMode(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("stat %q: %w", remote, err)
+		}
+		return statResult(true, mode), nil
+	}
+	mode, isDir, err := f.statMode(ctx, full)
+	if err != nil {
+		return nil, fmt.Errorf("stat %q: %w", remote, err)
+	}
+	return statResult(isDir, mode), nil
+}
+
+func statResult(isDir bool, mode *os.FileMode) map[string]any {
+	result := map[string]any{"isDir": isDir}
+	if mode != nil {
+		result["mode"] = fmt.Sprintf("%04o", *mode&0o7777)
+	}
+	return result
+}
+
+// rootMode tries MLST on the connection root, best effort.
+func (f *Fs) rootMode(ctx context.Context) (*os.FileMode, error) {
+	c, err := f.getFtpConnection(ctx)
+	if err != nil {
+		return nil, err
+	}
+	entry, err := c.GetEntry(f.opt.Enc.FromStandardPath(f.root))
+	f.putFtpConnection(&c, err)
+	if err != nil || entry == nil {
+		return nil, nil
+	}
+	return entry.Mode, nil
+}
+
+// statMode resolves the mode and directory flag for one server path.
+func (f *Fs) statMode(ctx context.Context, full string) (mode *os.FileMode, isDir bool, err error) {
+	c, err := f.getFtpConnection(ctx)
+	if err != nil {
+		return nil, false, fmt.Errorf("stat: %w", err)
+	}
+
+	// MLST reports the item directly when the server supports it. Items
+	// whose facts carry no UNIX.mode still fall through to the listing.
+	var entry *ftp.Entry
+	if c.IsTimePreciseInList() {
+		entry, err = c.GetEntry(f.opt.Enc.FromStandardPath(full))
+		if err != nil {
+			if translateErrorFile(err) == fs.ErrorObjectNotFound {
+				f.putFtpConnection(&c, nil)
+				return nil, false, fs.ErrorObjectNotFound
+			}
+			err = nil // fall through to the listing probe
+			entry = nil
+		}
+	}
+
+	if entry == nil || entry.Mode == nil {
+		// Parent-directory listing matched by name. Names on the wire are
+		// encoded; entryToStandard maps them back before comparing. When
+		// MLST already confirmed the item but its facts carried no mode,
+		// a listing that does not show it (hidden files, MLSD without the
+		// UNIX.mode fact) keeps that entry with the mode unknown rather
+		// than failing the stat.
+		dir, base := path.Dir(full), path.Base(full)
+		var files []*ftp.Entry
+		files, err = c.List(f.dirFromStandardPath(dir))
+		f.putFtpConnection(&c, err)
+		if err != nil {
+			if translateErrorFile(err) == fs.ErrorObjectNotFound && entry != nil {
+				return entry.Mode, entry.Type == ftp.EntryTypeFolder, nil
+			}
+			if err != nil {
+				return nil, false, err
+			}
+		}
+		matched := (*ftp.Entry)(nil)
+		for i := range files {
+			f.entryToStandard(files[i])
+			if files[i].Name == base {
+				matched = files[i]
+				break
+			}
+		}
+		if matched != nil {
+			entry = matched
+		}
+		if entry == nil {
+			return nil, false, fs.ErrorObjectNotFound
+		}
+	} else {
+		f.putFtpConnection(&c, nil)
+	}
+
+	isDir = entry.Type == ftp.EntryTypeFolder
+	mode = entry.Mode
+	return mode, isDir, nil
+}
+
 // Check the interfaces are satisfied
 var (
 	_ fs.Fs          = &Fs{}
@@ -1523,5 +1739,7 @@ var (
 	_ fs.DirMover    = &Fs{}
 	_ fs.PutStreamer = &Fs{}
 	_ fs.Shutdowner  = &Fs{}
+	_ fs.Commander   = &Fs{}
 	_ fs.Object      = &Object{}
+	_ fs.Metadataer  = &Object{}
 )
