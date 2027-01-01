@@ -59,6 +59,14 @@ func TestParseRFC3659LineCarriesUnixMode(t *testing.T) {
 	require.NotNil(t, e.Mode)
 	assert.Equal(t, os.FileMode(0o644), *e.Mode)
 
+	// pyftpdlib reports the fact with Python's oct() prefix.
+	e, err = parseRFC3659ListLine(
+		"type=file;size=42;unix.mode=0o644; test.dat",
+		time.Now(), time.UTC)
+	require.NoError(t, err)
+	require.NotNil(t, e.Mode)
+	assert.Equal(t, os.FileMode(0o644), *e.Mode)
+
 	// Fact keys are matched case-insensitively; malformed values must not
 	// fail the entry, they just leave the mode unset.
 	e, err = parseRFC3659ListLine(

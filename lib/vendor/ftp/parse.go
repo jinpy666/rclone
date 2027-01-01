@@ -79,9 +79,15 @@ func parseNextRFC3659ListLine(line string, loc *time.Location, e *Entry) (*Entry
 			}
 		case "unix.mode":
 			// dbx: RFC-3659 servers report permission bits as the
-			// UNIX.mode fact (e.g. "UNIX.mode=0644"); parse octal and
-			// ignore malformed values rather than failing the entry.
-			if mode, err := strconv.ParseUint(value, 8, 32); err == nil {
+			// UNIX.mode fact; the value format varies (vsftpd "0644",
+			// pyftpdlib "0o644" — Python's oct() form), so strip an octal
+			// prefix first and ignore malformed values rather than failing
+			// the entry.
+			text := value
+			if len(text) > 2 && text[0] == '0' && (text[1] == 'o' || text[1] == 'O') {
+				text = text[2:]
+			}
+			if mode, err := strconv.ParseUint(text, 8, 32); err == nil {
 				parsed := os.FileMode(mode)
 				e.Mode = &parsed
 			}
